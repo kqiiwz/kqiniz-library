@@ -1,544 +1,471 @@
 import sys
-from PyQt6.QtCore import Qt, QPoint
-from PyQt6.QtGui import QFont
-from PyQt6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QMessageBox, QStackedWidget, 
-    QComboBox, QDialog, QFormLayout, QMenu, QGraphicsDropShadowEffect, QFrame, QScrollArea
-)
+import traceback
+from datetime import datetime
+from PyQt6.QtCore import QPoint, QPropertyAnimation, QSize, Qt
+from PyQt6.QtGui import QFont, QIcon, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout, QLineEdit, QMainWindow,
+                             QSizeGrip, QStackedWidget, QVBoxLayout, QWidget)
+from sqlalchemy.exc import SQLAlchemyError
+import database as db
+import ui_styles as S
+from dialogs import media_details, password_dialog, register_dialog, username_dialog, message_dialog
+from views import (CatalogScreen, CategoriesScreen, ContactsScreen, HomeScreen, JournalScreen,
+                   LoansScreen, ReportsScreen, SearchScreen, UsersScreen)
+from widgets import (AnimatedBackground, AnimatedButton, Breadcrumbs, HeaderBar, IconNavButton,
+                     LogoMark, RightPanel, Toast, add_password_eye, crossfade, icon_from_kind, lbl,
+                     logo_pixmap)
 
-from database import init_db, User, Category, MediaItem, hash_password
-from ui_styles import APP_QSS
-from views import CustomHeaderWidget, HomeScreen, CatalogScreen, ReportsScreen, AnimatedBackgroundWidget
 
+# ────────────────────────── глобальный обработчик ошибок ──────────────────────────
+def _global_excepthook(exc_type, exc_value, exc_tb):
+    """Глобальный sys.excepthook: показывает message_dialog, пишет в audit_log."""
+    text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    try:
+        # Пытаемся записать в лог, если есть активная сессия
+        app = QApplication.instance()
+        if app:
+            for w in app.topLevelWidgets():
+                if isinstance(w, MainWindow):
+                    try:
+                        db.add_log(w.session, w.user, f"Критическая ошибка: {exc_value}", commit=True)
+                    except Exception:
+                        pass
+                    message_dialog(w, "Непредвиденная ошибка",
+                                   f"Произошла ошибка:\n{exc_value}\n\nПодробности в журнале.", error=True)
+                    break
+    except Exception:
+        pass
+    # Не даём приложению упасть
+    print(text, file=sys.stderr)
+
+
+sys.excepthook = _global_excepthook
+
+
+# ═════════════════════════ ОКНО ВХОДА ═════════════════════════
 class AuthWindow(QWidget):
     def __init__(self, session):
         super().__init__()
         self.session = session
-        self.oldPos = QPoint()
-        self.init_ui()
-
-    def init_ui(self):
-        self.setFixedSize(440, 440)
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setFixedSize(480, 640)
+        self.setWindowTitle("KQINIZ LIBRARY — вход")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-
-        self.bg_widget = AnimatedBackgroundWidget(self)
-        
-        main_container = QWidget(self.bg_widget)
-        main_container.setGeometry(20, 20, 400, 400)
-        main_container.setStyleSheet("""
-            QWidget { 
-                background: rgba(8, 11, 22, 0.95);
-                border: 1.5px solid rgba(139, 92, 246, 0.35);
-                border-radius: 24px; 
-            }
-        """)
-
-        layout = QVBoxLayout(main_container)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setContentsMargins(35, 20, 35, 25)
-        layout.setSpacing(16)
-
-        top_bar = QHBoxLayout()
-        top_bar.addStretch()
-        close_btn = QPushButton("✕")
-        close_btn.setFixedSize(30, 30)
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet("QPushButton { background: transparent; border: none; color: #94A3B8; font-size: 15px; font-weight: bold; } QPushButton:hover { color: #EC4899; background: rgba(255,255,255,0.05); border-radius: 8px; }")
-        close_btn.clicked.connect(self.close)
-        top_bar.addWidget(close_btn)
-        layout.addLayout(top_bar)
-
-        title = QLabel("KQINIZ LIBRARY")
-        title.setFont(QFont("Segoe UI", 22, QFont.Weight.Bold))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        bg = AnimatedBackground(radius=S.WINDOW_RADIUS)
+        outer.addWidget(bg)
+        lay = QVBoxLayout(bg)
+        lay.setContentsMargins(40, 16, 40, 26)
+        lay.setSpacing(10)
+        top = QHBoxLayout()
+        top.addStretch()
+        close = AnimatedButton("✕", "iconclose")
+        close.setFixedSize(34, 34)
+        close.setToolTip("Закрыть")
+        close.clicked.connect(self.close)
+        top.addWidget(close)
+        lay.addLayout(top)
+        lay.addStretch(1)
+        # Логотип с «дыханием» свечения
+        lay.addWidget(LogoMark(120, animated=True), 0, Qt.AlignmentFlag.AlignHCenter)
+        title = lbl("KQINIZ LIBRARY", "h1")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setStyleSheet("border: none; background: transparent; color: #8B5CF6; letter-spacing: 2px;")
-        layout.addWidget(title)
+        title.setStyleSheet(f"letter-spacing: 5px; color: {S.VIOLET_SOFT}; font-size: 30px;")
+        lay.addWidget(title)
+        sub = lbl("Книги и фильмы — в одном каталоге", "muted")
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(sub)
+        lay.addSpacing(10)
+        # Стеклянная карточка с формой
+        card = QFrame()
+        card.setObjectName("panel")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(22, 22, 22, 20)
+        cl.setSpacing(12)
+        self.username = QLineEdit()
+        self.username.setPlaceholderText("Логин")
+        self.username.setMaxLength(30)
+        self.username.setFixedHeight(46)
+        self.username.addAction(icon_from_kind("users", S.MUTED, 20), QLineEdit.ActionPosition.LeadingPosition)
+        cl.addWidget(self.username)
+        self.password = QLineEdit()
+        self.password.setPlaceholderText("Пароль")
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setMaxLength(64)
+        self.password.setFixedHeight(46)
+        self.password.addAction(icon_from_kind("lock", S.MUTED, 20), QLineEdit.ActionPosition.LeadingPosition)
+        add_password_eye(self.password)  # «глазик» внутри поля
+        cl.addWidget(self.password)
+        self.error = lbl("", "error")
+        self.error.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.error.setFixedHeight(20)
+        cl.addWidget(self.error)
+        login = AnimatedButton("Войти в систему", "primary")
+        login.setFixedHeight(48)
+        login.setDefault(True)
+        login.clicked.connect(self.handle_login)
+        cl.addWidget(login)
+        reg = AnimatedButton("Создать аккаунт", "ghost")
+        reg.setFixedHeight(44)
+        reg.clicked.connect(self.open_register)
+        cl.addWidget(reg)
+        lay.addWidget(card)
+        lay.addStretch(1)
+        self.username.returnPressed.connect(self.password.setFocus)
+        self.password.returnPressed.connect(self.handle_login)
+        self._faded = False
 
-        subtitle = QLabel("Авторизация в системе")
-        subtitle.setStyleSheet("color: #94A3B8; font-size: 13px; border: none; background: transparent;")
-        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(subtitle)
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._faded:  # плавное появление окна входа
+            self._faded = True
+            self.setWindowOpacity(0.0)
+            a = QPropertyAnimation(self, b"windowOpacity", self)
+            a.setDuration(450)
+            a.setStartValue(0.0)
+            a.setEndValue(1.0)
+            a.start()
+            self._fade = a
 
-        self.username_input = QLineEdit()
-        self.username_input.setFixedHeight(44)
-        self.username_input.setPlaceholderText("Логин (admin / user)")
-        layout.addWidget(self.username_input)
+    def open_register(self):
+        def _on_created(new_login):
+            self.username.setText(new_login)
+            self.password.clear()
+            self.error.setText("")
+            self.password.setFocus()
 
-        pass_layout = QHBoxLayout()
-        pass_layout.setSpacing(8)
-        
-        self.password_input = QLineEdit()
-        self.password_input.setFixedHeight(44)
-        self.password_input.setPlaceholderText("Пароль")
-        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-        pass_layout.addWidget(self.password_input)
+        register_dialog(self, self.session, on_created=_on_created)
 
-        self.eye_btn = QPushButton("ПОКАЗАТЬ")
-        self.eye_btn.setFixedSize(95, 44)
-        self.eye_btn.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        self.eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.eye_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #080B16;
-                border: 1.5px solid rgba(139, 92, 246, 0.3);
-                border-radius: 12px;
-                color: #8B5CF6;
-                padding: 0px;
-            }
-            QPushButton:hover {
-                border: 1.5px solid #8B5CF6;
-                background-color: #0F1223;
-                color: #EC4899;
-            }
-        """)
-        self.eye_btn.clicked.connect(self.toggle_password_visibility)
-        pass_layout.addWidget(self.eye_btn)
-        
-        layout.addLayout(pass_layout)
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.windowHandle():
+            self.windowHandle().startSystemMove()
 
-        login_btn = QPushButton("Войти в систему")
-        login_btn.setFixedHeight(44)
-        login_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        login_btn.clicked.connect(self.handle_login)
-        layout.addWidget(login_btn)
+    def shake(self):
+        """АНИМАЦИЯ ОБЪЕКТА: окно «трясётся» при неверном пароле."""
+        x, y = self.x(), self.y()
+        a = QPropertyAnimation(self, b"pos", self)
+        a.setDuration(400)
+        for t, dx in ((0, 0), (0.15, -12), (0.3, 12), (0.45, -9), (0.6, 9), (0.8, -4), (1, 0)):
+            a.setKeyValueAt(t, QPoint(x + dx, y))
+        a.start()
+        self._shake = a
 
-        exit_btn = QPushButton("Выйти из приложения")
-        exit_btn.setFixedHeight(40)
-        exit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        exit_btn.setStyleSheet("QPushButton { background: transparent; border: 1px solid rgba(236, 72, 153, 0.3); color: #EC4899; } QPushButton:hover { background: rgba(236, 72, 153, 0.1); border: 1px solid #EC4899; }")
-        exit_btn.clicked.connect(self.close)
-        layout.addWidget(exit_btn)
-
-        main_layout.addWidget(self.bg_widget)
-
-    def toggle_password_visibility(self):
-        if self.password_input.echoMode() == QLineEdit.EchoMode.Password:
-            self.password_input.setEchoMode(QLineEdit.EchoMode.Normal)
-            self.eye_btn.setText("СКРЫТЬ")
-        else:
-            self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-            self.eye_btn.setText("ПОКАЗАТЬ")
-
-    def mousePressEvent(self, event): self.oldPos = event.globalPosition().toPoint()
-    def mouseMoveEvent(self, event):
-        delta = event.globalPosition().toPoint() - self.oldPos
-        self.move(self.x() + delta.x(), self.y() + delta.y())
-        self.oldPos = event.globalPosition().toPoint()
+    def fail(self, text):
+        self.error.setText(text)
+        self.shake()
 
     def handle_login(self):
-        u = self.username_input.text().strip()
-        p = self.password_input.text().strip()
-        user = self.session.query(User).filter_by(username=u, password_hash=hash_password(p)).first()
-        if user:
-            self.main_window = MainWindow(self.session, user)
-            self.main_window.show()
-            self.close()
-        else:
-            dlg = QDialog(self)
-            dlg.setFixedSize(360, 180)
-            dlg.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-            dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-            
-            c = QWidget(dlg)
-            c.setGeometry(0, 0, 360, 180)
-            c.setStyleSheet("background-color: #080B16; border: 1.5px solid rgba(236, 72, 153, 0.4); border-radius: 18px;")
-            
-            lay = QVBoxLayout(c)
-            lay.setContentsMargins(25, 20, 25, 20)
-            lay.setSpacing(12)
-            
-            t = QLabel("ОШИБКА ВХОДА")
-            t.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
-            t.setStyleSheet("color: #EC4899; border: none; background: transparent;")
-            lay.addWidget(t)
-            
-            msg = QLabel("Неверный логин или пароль!")
-            msg.setStyleSheet("font-size: 14px; color: #CBD5E1; border: none; background: transparent;")
-            lay.addWidget(msg)
-            lay.addStretch()
-            
-            ok = QPushButton("ОК")
-            ok.setFixedHeight(38)
-            ok.setCursor(Qt.CursorShape.PointingHandCursor)
-            ok.clicked.connect(dlg.close)
-            lay.addWidget(ok)
-            dlg.exec()
+        name, pw = self.username.text().strip(), self.password.text()
+        if not name or not pw:
+            self.fail("Введите логин и пароль")
+            return
+        try:
+            user = db.authenticate(self.session, name, pw)
+        except (SQLAlchemyError, OSError) as ex:
+            self.fail(f"Ошибка БД: {ex}")
+            return
+        if not user:
+            self.password.clear()
+            self.fail("Неверный логин или пароль")
+            return
+        self.main_window = MainWindow(self.session, user)
+        self.main_window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.main_window.show()
+        self.close()
 
 
+# ═════════════════════════ ГЛАВНОЕ ОКНО ═════════════════════════
 class MainWindow(QMainWindow):
+    TITLES = {
+        "home": "Главная",
+        "catalog": "Каталог",
+        "loans": "Выдачи",
+        "search": "Поиск",
+        "reports": "Отчёты",
+        "users": "Пользователи",
+        "categories": "Категории",
+        "journal": "Журнал действий",
+        "contacts": "Контакты",
+    }
+
     def __init__(self, session, user):
         super().__init__()
         self.session = session
-        self.current_user = user
-        self.oldPos = QPoint()
-        self.init_ui()
-
-    def init_ui(self):
-        self.resize(1350, 820)
+        self.user = user
+        self.is_admin = user.role == db.ROLE_ADMIN
+        self.current_key = "home"
+        self._exited = False
+        self.setWindowTitle("KQINIZ LIBRARY")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
-
-        central = QWidget()
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(15, 10, 15, 12)
-        layout.setSpacing(12)
-
-        header = CustomHeaderWidget()
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(25, 0, 25, 0)
-        
-        self.logo_btn = QPushButton("KQINIZ LIBRARY")
-        self.logo_btn.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-        self.logo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.logo_btn.setStyleSheet("""
-            QPushButton { background: transparent; border: none; color: #8B5CF6; letter-spacing: 1.5px; text-align: left; }
-            QPushButton:hover { color: #EC4899; background: transparent; border: none; }
-        """)
-        self.logo_btn.clicked.connect(lambda: self.switch_screen(0, "Главная"))
-        h_layout.addWidget(self.logo_btn)
-
-        self.breadcrumb = QLabel("Главная")
-        self.breadcrumb.setStyleSheet("color: #94A3B8; font-size: 15px; background: transparent; margin-left: 20px; border: none;")
-        h_layout.addWidget(self.breadcrumb)
-        h_layout.addStretch()
-
-        b_home = QPushButton("Главная")
-        b_home.setCursor(Qt.CursorShape.PointingHandCursor)
-        b_home.clicked.connect(lambda: self.switch_screen(0, "Главная"))
-        h_layout.addWidget(b_home)
-
-        b_cat = QPushButton("Каталог")
-        b_cat.setCursor(Qt.CursorShape.PointingHandCursor)
-        b_cat.clicked.connect(lambda: self.switch_screen(1, "Главная / Каталог"))
-        h_layout.addWidget(b_cat)
-
-        b_rep = QPushButton("Отчеты")
-        b_rep.setCursor(Qt.CursorShape.PointingHandCursor)
-        b_rep.clicked.connect(lambda: self.switch_screen(2, "Главная / Отчеты"))
-        h_layout.addWidget(b_rep)
-
-        self.prof_btn = QPushButton(f"  {self.current_user.username.capitalize()} ({self.current_user.role.upper()})  ▼")
-        self.prof_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        menu = QMenu(self)
-        menu.addAction("О программе", self.show_about)
-        menu.addSeparator()
-        menu.addAction("Сменить аккаунт", self.switch_acc)
-        menu.addAction("Выйти", self.close)
-        self.prof_btn.setMenu(menu)
-        h_layout.addWidget(self.prof_btn)
-
-        min_b = QPushButton("—")
-        min_b.setFixedSize(34, 34)
-        min_b.setCursor(Qt.CursorShape.PointingHandCursor)
-        min_b.clicked.connect(self.showMinimized)
-        min_b.setStyleSheet("background: transparent; border: none; color: #94A3B8; font-weight: bold; font-size: 16px;")
-        h_layout.addWidget(min_b)
-
-        cls_b = QPushButton("✕")
-        cls_b.setFixedSize(34, 34)
-        cls_b.setCursor(Qt.CursorShape.PointingHandCursor)
-        cls_b.clicked.connect(self.close)
-        cls_b.setStyleSheet("background: transparent; border: none; color: #94A3B8; font-weight: bold; font-size: 16px;")
-        h_layout.addWidget(cls_b)
-
-        layout.addWidget(header)
-
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.resize(1380, 860)
+        self.setMinimumSize(1280, 760)
+        self._panel_collapsed = False
+        self._panel_user_override = None  # True/False/None — ручной выбор пользователя
+        bg = AnimatedBackground(radius=S.WINDOW_RADIUS)
+        self.setCentralWidget(bg)
+        root = QVBoxLayout(bg)
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(6)
+        root.addWidget(self._build_header())
+        body = QHBoxLayout()
+        body.setContentsMargins(14, 6, 14, 4)
+        body.setSpacing(16)
+        body.addWidget(self._build_sidebar())
+        center_col = QVBoxLayout()
+        center_col.setSpacing(8)
+        self.crumbs = Breadcrumbs()
+        self.crumbs.navigate.connect(self.show_page)
+        center_col.addWidget(self.crumbs)
         self.stack = QStackedWidget()
-        self.home_screen = HomeScreen(self.session, self.current_user, self)
-        self.catalog_screen = CatalogScreen(self.session, self.current_user, self)
-        self.reports_screen = ReportsScreen(self.session)
-        
-        self.stack.addWidget(self.home_screen)
-        self.stack.addWidget(self.catalog_screen)
-        self.stack.addWidget(self.reports_screen)
-        layout.addWidget(self.stack)
+        center_col.addWidget(self.stack, 1)
+        body.addLayout(center_col, 1)
+        # Кнопка сворачивания правой панели
+        self.panel_toggle = AnimatedButton("◀", "ghost")
+        self.panel_toggle.setFixedSize(32, 64)
+        self.panel_toggle.setToolTip("Свернуть правую панель")
+        self.panel_toggle.setStyleSheet(
+            "QPushButton { border-radius: 16px; font-size: 14px; padding: 0; "
+            "background: rgba(26,19,66,0.75); border: 1px solid rgba(167,139,250,0.35); }"
+            "QPushButton:hover { background: rgba(139,92,246,0.28); }"
+        )
+        self.panel_toggle.clicked.connect(self._toggle_right_panel)
+        body.addWidget(self.panel_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.right_panel = RightPanel(self.user, self)
+        self.right_panel.search_submitted.connect(self._run_search_text)
+        self.right_panel.logout_requested.connect(lambda: self.logout())
+        self.right_panel.username_change_requested.connect(lambda: username_dialog(self, self.user))
+        self.right_panel.password_change_requested.connect(lambda: password_dialog(self, self.user, own=True))
+        self.right_panel.contacts_requested.connect(lambda: self.show_page("contacts"))
+        body.addWidget(self.right_panel)
+        root.addLayout(body, 1)
+        root.addWidget(self._build_footer())
+        self.search = self.right_panel.search_input
+        self.search.returnPressed.connect(self.run_search)
+        self.toast = Toast(bg)
+        self.pages = {}
+        self._add_page("home", HomeScreen(self))
+        self._add_page("catalog", CatalogScreen(self))
+        self._add_page("loans", LoansScreen(self))
+        self._add_page("search", SearchScreen(self))
+        self._add_page("reports", ReportsScreen(self))
+        if self.is_admin:
+            self._add_page("users", UsersScreen(self))
+            self._add_page("categories", CategoriesScreen(self))
+            self._add_page("journal", JournalScreen(self))
+        self._add_page("contacts", ContactsScreen(self))
+        QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
+        self.show_page("home")
 
-        footer = QLabel("© 2026 KQINIZ LIBRARY. Учебный проект колледжа.")
-        footer.setStyleSheet("color: #475569; font-size: 13px; border: none;")
-        layout.addWidget(footer)
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
 
-        self.setCentralWidget(central)
+    def _build_header(self):
+        header = HeaderBar()
+        h = QHBoxLayout(header)
+        h.setContentsMargins(20, 0, 14, 0)
+        h.setSpacing(10)
+        logo = AnimatedButton("KQINIZ LIBRARY", "crumb")
+        logo.setIcon(QIcon(logo_pixmap(28)))
+        logo.setIconSize(QSize(28, 28))
+        logo.setStyleSheet(
+            f'QPushButton {{ font-family:"{S.HEAD_FAMILY}"; font-size:17px; letter-spacing:2px; '
+            f'color:{S.VIOLET_SOFT}; padding: 4px 8px; }} '
+            f'QPushButton:hover {{ color:{S.LIVE_ACCENT}; }}'
+        )
+        logo.clicked.connect(lambda: self.show_page("home"))
+        h.addWidget(logo)
+        h.addStretch()
+        for text, variant, handler in (
+            ("—", "icon", self.showMinimized),
+            ("☐", "icon", self._toggle_max),
+            ("✕", "iconclose", self.close),
+        ):
+            b = AnimatedButton(text, variant)
+            b.setFixedSize(32, 32)
+            b.clicked.connect(handler)
+            h.addWidget(b)
+        return header
 
-    def mousePressEvent(self, event): self.oldPos = event.globalPosition().toPoint()
-    def mouseMoveEvent(self, event):
-        delta = event.globalPosition().toPoint() - self.oldPos
-        self.move(self.x() + delta.x(), self.y() + delta.y())
-        self.oldPos = event.globalPosition().toPoint()
+    def _build_sidebar(self):
+        side = QFrame()
+        side.setObjectName("railCapsule")
+        side.setFixedWidth(S.RAIL_WIDTH)
+        lay = QVBoxLayout(side)
+        lay.setContentsMargins(8, 16, 8, 14)
+        lay.setSpacing(8)
+        logo_mark = LogoMark(48, parent=side)
+        logo_mark.setToolTip("KQINIZ LIBRARY — На главную")
+        logo_mark.clicked.connect(lambda: self.show_page("home"))
+        lay.addWidget(logo_mark, 0, Qt.AlignmentFlag.AlignHCenter)
+        lay.addSpacing(8)
+        self.nav = {}
+        group = QButtonGroup(self)
+        group.setExclusive(True)
 
-    def switch_acc(self):
-        self.auth = AuthWindow(self.session)
+        def add_icon_nav(key, icon_kind, tip):
+            btn = IconNavButton(icon_kind, tip, side)
+            btn.clicked.connect(lambda _=False, k=key: self.show_page(k))
+            group.addButton(btn)
+            self.nav[key] = btn
+            lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        add_icon_nav("home", "home", "Главная")
+        add_icon_nav("catalog", "catalog", "Каталог")
+        add_icon_nav("loans", "loans", "Выдачи" if self.is_admin else "Мои выдачи")
+        add_icon_nav("reports", "reports", "Отчёты")
+        if self.is_admin:
+            add_icon_nav("users", "users", "Пользователи")
+            add_icon_nav("categories", "categories", "Категории")
+            add_icon_nav("journal", "journal", "Журнал действий")
+        add_icon_nav("contacts", "contacts", "Контакты")
+        lay.addStretch()
+        out_btn = IconNavButton("logout", "Сменить аккаунт", side)
+        out_btn.setCheckable(False)
+        out_btn.clicked.connect(lambda: self.logout())
+        lay.addWidget(out_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        return side
+
+    def _build_footer(self):
+        f = QWidget()
+        f.setFixedHeight(32)
+        h = QHBoxLayout(f)
+        h.setContentsMargins(24, 0, 12, 4)
+        h.addWidget(lbl("© 2026 KQINIZ LIBRARY", "dim"))
+        h.addStretch()
+        h.addWidget(lbl("Питаленко Екатерина · группа 22о", "dim"))
+        h.addWidget(QSizeGrip(f))
+        return f
+
+    def _add_page(self, key, page):
+        self.pages[key] = page
+        self.stack.addWidget(page)
+
+    def _set_crumbs(self, key, extra=None):
+        title = self.TITLES[key]
+        if key == "loans" and not self.is_admin:
+            title = "Мои выдачи"
+        path = [] if key == "home" else [("Главная", "home")]
+        path.append((title, key if extra else None))
+        if extra:
+            path.append((extra, None))
+        self.crumbs.set_path(path)
+
+    def show_page(self, key):
+        self.current_key = key
+        page = self.pages[key]
+        old = self.stack.currentWidget()
+        snapshot = old.grab() if (self.isVisible() and old is not None and old is not page) else None
+        self.stack.setCurrentWidget(page)
+        page.refresh()
+        self.right_panel.refresh_stats(self.session)
+        if snapshot is not None:
+            crossfade(self.stack, snapshot)
+        self._set_crumbs(key)
+        if key in self.nav:
+            self.nav[key].setChecked(True)
+        else:
+            for b in self.nav.values():
+                b.setAutoExclusive(False)
+                b.setChecked(False)
+                b.setAutoExclusive(True)
+
+    def refresh_profile(self):
+        self.right_panel.update_user(self.user)
+        if "home" in self.pages:
+            self.pages["home"].refresh()
+
+    def data_changed(self):
+        self.pages[self.current_key].refresh()
+        self.right_panel.refresh_stats(self.session)
+
+    def _run_search_text(self, text: str):
+        clean = (text or "").strip()
+        if len(clean) < 2:
+            self.toast.show_message("Введите минимум 2 символа для поиска")
+            return
+        self.pages["search"].set_query(clean)
+        self.show_page("search")
+
+    def run_search(self):
+        self._run_search_text(self.search.text())
+
+    def open_details(self, item):
+        self.crumbs.set_path([("Главная", "home"), ("Каталог", "catalog"), (item.title, None)])
+        try:
+            media_details(self, item)
+        finally:
+            self._set_crumbs(self.current_key)
+            self.right_panel.refresh_stats(self.session)
+
+    def _toggle_max(self):
+        self.showNormal() if self.isMaximized() else self.showMaximized()
+
+    def _toggle_right_panel(self):
+        """Ручное сворачивание/разворачивание правой панели."""
+        self._panel_user_override = not self._panel_collapsed
+        self._apply_panel_visibility(force_collapsed=self._panel_user_override)
+
+    def _apply_panel_visibility(self, force_collapsed=None):
+        if force_collapsed is None:
+            if self._panel_user_override is not None:
+                collapsed = self._panel_user_override
+            else:
+                collapsed = self.width() < 1400
+        else:
+            collapsed = force_collapsed
+        self._panel_collapsed = collapsed
+        self.right_panel.setVisible(not collapsed)
+        self.panel_toggle.setText("▶" if collapsed else "◀")
+        self.panel_toggle.setToolTip("Развернуть панель" if collapsed else "Свернуть панель")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # Авто-сворачивание при ширине < 1400, если пользователь не задал вручную
+        if self._panel_user_override is None:
+            self._apply_panel_visibility()
+        if self.toast.isVisible():
+            self.toast.move((self.width() - self.toast.width()) // 2, self.height() - self.toast.height() - 56)
+
+    def _log_exit(self):
+        if not self._exited:
+            self._exited = True
+            try:
+                db.add_log(self.session, self.user, "Выход из системы")
+            except Exception:
+                self.session.rollback()
+
+    def logout(self, log=True):
+        if log:
+            self._log_exit()
+        else:
+            self._exited = True
+        # После restore session уже новая; иначе берём текущую
+        sess = self.session
+        self.auth = AuthWindow(sess)
         self.auth.show()
         self.close()
 
-    def switch_screen(self, idx, text):
-        self.stack.setCurrentIndex(idx)
-        self.breadcrumb.setText(text)
-        if idx == 1:
-            self.catalog_screen.load_cards()
-
-    def open_details(self, item):
-        dlg = QDialog(self)
-        dlg.setFixedSize(460, 310)
-        dlg.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        
-        c = QWidget(dlg)
-        c.setGeometry(0, 0, 460, 310)
-        c.setStyleSheet("background-color: #080B16; border: 1.5px solid rgba(139, 92, 246, 0.4); border-radius: 20px;")
-        
-        lay = QVBoxLayout(c)
-        lay.setContentsMargins(30, 25, 30, 25)
-        lay.setSpacing(16)
-
-        t = QLabel(item.title)
-        t.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
-        t.setStyleSheet("color: #8B5CF6; border: none; background: transparent;")
-        lay.addWidget(t)
-
-        info = QLabel(f"<b>ID:</b> {item.id}<br><br><b>Автор / Режиссер:</b> {item.author_director}<br><br><b>Категория:</b> {item.category.name}<br><br><b>Статус:</b> {item.status}")
-        info.setStyleSheet("font-size: 15px; color: #CBD5E1; line-height: 1.4; border: none; background: transparent;")
-        lay.addWidget(info)
-        lay.addStretch()
-
-        b_lay = QHBoxLayout()
-        if self.current_user.role == 'admin':
-            ed = QPushButton("Изменить")
-            ed.setFixedHeight(42)
-            ed.setCursor(Qt.CursorShape.PointingHandCursor)
-            ed.clicked.connect(lambda: [dlg.close(), self.edit_item(item)])
-            b_lay.addWidget(ed)
-            
-            dl = QPushButton("Удалить")
-            dl.setFixedHeight(42)
-            dl.setCursor(Qt.CursorShape.PointingHandCursor)
-            dl.setStyleSheet("background-color: #7F1D1D; border-color: #991B1B;")
-            dl.clicked.connect(lambda: [dlg.close(), self.delete_item(item)])
-            b_lay.addWidget(dl)
-        
-        cls = QPushButton("Закрыть")
-        cls.setFixedHeight(42)
-        cls.setCursor(Qt.CursorShape.PointingHandCursor)
-        cls.clicked.connect(dlg.close)
-        b_lay.addWidget(cls)
-        
-        lay.addLayout(b_lay)
-        dlg.exec()
-
-    def add_item(self):
-        dlg = QDialog(self)
-        dlg.setFixedSize(460, 390)
-        dlg.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        
-        c = QWidget(dlg)
-        c.setGeometry(0, 0, 460, 390)
-        c.setStyleSheet("background-color: #080B16; border: 1.5px solid rgba(139, 92, 246, 0.4); border-radius: 20px;")
-        
-        lay = QVBoxLayout(c)
-        lay.setContentsMargins(30, 25, 30, 25)
-        lay.setSpacing(10)
-
-        t_lbl = QLabel("Добавить запись")
-        t_lbl.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-        t_lbl.setStyleSheet("color: #8B5CF6; border: none; background: transparent;")
-        lay.addWidget(t_lbl)
-        
-        t_in, a_in, c_in = QLineEdit(), QLineEdit(), QComboBox()
-        t_in.setFixedHeight(42)
-        a_in.setFixedHeight(42)
-        c_in.setFixedHeight(42)
-        
-        for cat in self.session.query(Category).all(): 
-            c_in.addItem(cat.name, cat.id)
-        
-        lay.addWidget(QLabel("Название:"))
-        lay.addWidget(t_in)
-        lay.addWidget(QLabel("Автор / Режиссер:"))
-        lay.addWidget(a_in)
-        lay.addWidget(QLabel("Жанр:"))
-        lay.addWidget(c_in)
-        
-        lay.addSpacing(6)
-        b_lay = QHBoxLayout()
-        save = QPushButton("Сохранить")
-        save.setFixedHeight(42)
-        save.setCursor(Qt.CursorShape.PointingHandCursor)
-        save.clicked.connect(lambda: (
-            self.session.add(MediaItem(title=t_in.text(), author_director=a_in.text(), category_id=c_in.currentData(), status="Доступно")),
-            self.session.commit(), self.catalog_screen.load_cards(), dlg.close()
-        ))
-        b_lay.addWidget(save)
-        
-        cls = QPushButton("Закрыть")
-        cls.setFixedHeight(42)
-        cls.setCursor(Qt.CursorShape.PointingHandCursor)
-        cls.clicked.connect(dlg.close)
-        b_lay.addWidget(cls)
-        
-        lay.addLayout(b_lay)
-        dlg.exec()
-
-    def edit_item(self, item):
-        dlg = QDialog(self)
-        dlg.setFixedSize(460, 330)
-        dlg.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        
-        c = QWidget(dlg)
-        c.setGeometry(0, 0, 460, 330)
-        c.setStyleSheet("background-color: #080B16; border: 1.5px solid rgba(139, 92, 246, 0.4); border-radius: 20px;")
-        
-        lay = QVBoxLayout(c)
-        lay.setContentsMargins(30, 25, 30, 25)
-        lay.setSpacing(12)
-        
-        t_label = QLabel("Редактировать запись")
-        t_label.setFont(QFont("Segoe UI", 18, QFont.Weight.Bold))
-        t_label.setStyleSheet("color: #8B5CF6; border: none; background: transparent;")
-        lay.addWidget(t_label)
-
-        t_in = QLineEdit(item.title)
-        a_in = QLineEdit(item.author_director)
-        t_in.setFixedHeight(42)
-        a_in.setFixedHeight(42)
-        
-        lbl_title = QLabel("Название:")
-        lbl_title.setStyleSheet("border: none; background: transparent; color: #94A3B8;")
-        lay.addWidget(lbl_title)
-        lay.addWidget(t_in)
-
-        lbl_author = QLabel("Автор / Режиссер:")
-        lbl_author.setStyleSheet("border: none; background: transparent; color: #94A3B8;")
-        lay.addWidget(lbl_author)
-        lay.addWidget(a_in)
-        
-        lay.addSpacing(6)
-        b_lay = QHBoxLayout()
-        upd = QPushButton("Обновить")
-        upd.setFixedHeight(42)
-        upd.setCursor(Qt.CursorShape.PointingHandCursor)
-        upd.clicked.connect(lambda: (
-            setattr(item, 'title', t_in.text()), 
-            setattr(item, 'author_director', a_in.text()),
-            self.session.commit(), 
-            self.catalog_screen.load_cards(), 
-            dlg.close()
-        ))
-        b_lay.addWidget(upd)
-        
-        cls = QPushButton("Закрыть")
-        cls.setFixedHeight(42)
-        cls.setCursor(Qt.CursorShape.PointingHandCursor)
-        cls.clicked.connect(dlg.close)
-        b_lay.addWidget(cls)
-        
-        lay.addLayout(b_lay)
-        dlg.exec()
-
-    def delete_item(self, item):
-        dlg = QDialog(self)
-        dlg.setFixedSize(380, 180)
-        dlg.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        
-        c = QWidget(dlg)
-        c.setGeometry(0, 0, 380, 180)
-        c.setStyleSheet("background-color: #080B16; border: 1.5px solid rgba(236, 72, 153, 0.4); border-radius: 18px;")
-        
-        lay = QVBoxLayout(c)
-        lay.setContentsMargins(25, 20, 25, 20)
-        lay.setSpacing(14)
-        
-        t = QLabel("ПОДТВЕРЖДЕНИЕ")
-        t.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
-        t.setStyleSheet("color: #EC4899; border: none; background: transparent;")
-        lay.addWidget(t)
-        
-        msg = QLabel(f"Удалить «{item.title}»?")
-        msg.setStyleSheet("font-size: 15px; color: #CBD5E1; border: none; background: transparent;")
-        lay.addWidget(msg)
-        lay.addStretch()
-        
-        b_lay = QHBoxLayout()
-        yes_btn = QPushButton("Удалить")
-        yes_btn.setFixedHeight(40)
-        yes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        yes_btn.setStyleSheet("background-color: #7F1D1D; border-color: #991B1B;")
-        yes_btn.clicked.connect(lambda: (
-            self.session.delete(item),
-            self.session.commit(),
-            self.catalog_screen.load_cards(),
-            dlg.close()
-        ))
-        b_lay.addWidget(yes_btn)
-        
-        no_btn = QPushButton("Отмена")
-        no_btn.setFixedHeight(40)
-        no_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        no_btn.clicked.connect(dlg.close)
-        b_lay.addWidget(no_btn)
-        
-        lay.addLayout(b_lay)
-        dlg.exec()
-
-    def show_about(self):
-        dlg = QDialog(self)
-        dlg.setFixedSize(500, 320)
-        dlg.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        
-        c = QWidget(dlg)
-        c.setGeometry(0, 0, 500, 320)
-        c.setStyleSheet("""
-            QWidget {
-                background-color: #080B16;
-                border: 1.5px solid rgba(139, 92, 246, 0.4);
-                border-radius: 20px;
-            }
-            QLabel {
-                border: none;
-                background: transparent;
-            }
-        """)
-        
-        lay = QVBoxLayout(c)
-        lay.setContentsMargins(35, 30, 35, 25)
-        lay.setSpacing(16)
-        
-        t = QLabel("О ПРОГРАММЕ")
-        t.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
-        t.setStyleSheet("color: #8B5CF6; letter-spacing: 1px;")
-        lay.addWidget(t)
-        
-        info = QLabel(
-            "<span style='color: #94A3B8;'>Проект:</span> <b style='color: #FFFFFF;'>KQINIZ LIBRARY</b><br><br>"
-            "<span style='color: #94A3B8;'>Разработчик:</span> <b style='color: #FFFFFF;'>Питаленко Екатерина (группа 22о)</b><br><br>"
-            "<span style='color: #94A3B8;'>Стек технологий:</span> <b style='color: #8B5CF6;'>Python, PyQt6, SQLAlchemy, SQLite, Pandas</b>"
-        )
-        info.setStyleSheet("font-size: 15px; line-height: 1.6;")
-        lay.addWidget(info)
-        lay.addStretch()
-        
-        cls = QPushButton("Закрыть")
-        cls.setFixedHeight(42)
-        cls.setCursor(Qt.CursorShape.PointingHandCursor)
-        cls.clicked.connect(dlg.close)
-        lay.addWidget(cls)
-        dlg.exec()
+    def closeEvent(self, e):
+        self._log_exit()
+        super().closeEvent(e)
 
 
-if __name__ == "__main__":
-    session = init_db()
+def main():
+    session = db.init_db()
     app = QApplication(sys.argv)
-    
-    app_font = QFont("Segoe UI", 11)
-    app.setFont(app_font)
-
-    app.setStyleSheet(APP_QSS)
+    head = S.pick_family(S.HEAD_CANDIDATES)
+    body = S.pick_family(S.BODY_CANDIDATES)
+    S.HEAD_FAMILY = head
+    app.setFont(QFont(body, 11))
+    app.setStyleSheet(S.build_qss(head, body))
     auth = AuthWindow(session)
     auth.show()
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
